@@ -1,0 +1,161 @@
+================================================================================
+  WISIPAY ASSESSMENT 1 — TEST QUERIES
+  Agentic Query System Evaluation
+================================================================================
+
+Instructions
+------------
+These 18 queries are to be run against the agentic system you have built.
+For each query, paste the exact question into your system and record the full
+response it produces. Submit your responses in a file named:
+
+    YourName_TestResponses.txt
+
+Use the same question numbers. Do not modify the questions.
+Data sources are in the Assessment_1 folder alongside this file.
+
+================================================================================
+
+Q1.
+How many unique transaction IDs are recorded in the system between May 1 and May 4, 2026?
+
+[Answer goes here]
+
+--------------------------------------------------------------------------------
+
+Q2.
+What is the final status of TXN10006, and what concern does it raise about the health of this transaction?
+
+[Answer goes here]
+
+--------------------------------------------------------------------------------
+
+Q3.
+Which transactions were flagged and blocked by the fraud detection engine? Who initiated them, and what amounts were involved?
+
+[Answer goes here]
+
+--------------------------------------------------------------------------------
+
+Q4.
+How many transactions did Rohan Mehta initiate in total?
+Provide a breakdown of outcomes — how many succeeded, how many failed,
+and are any still unresolved?
+
+[Answer goes here]
+
+--------------------------------------------------------------------------------
+
+Q5.
+A transaction was submitted with an amount in USD instead of INR.
+Identify the transaction, explain what the provider returned, and state
+the correct user-facing error message that should be displayed.
+
+[Answer goes here]
+
+--------------------------------------------------------------------------------
+
+Q6.
+Describe the complete journey of TXN10039 — how many attempts were made,
+which provider handled it, what the latency was per attempt, and why did
+it ultimately fail?
+
+[Answer goes here]
+
+--------------------------------------------------------------------------------
+
+Q7.
+Which user initiated the most failed transactions (counting all failure-type final statuses combined)? What was their overall success rate?
+
+[Answer goes here]
+
+--------------------------------------------------------------------------------
+
+Q8.
+What does error code F311 mean? List every transaction in the dataset that received F311 as its final status, including initiator, beneficiary,
+and amount for each.
+
+[Answer goes here]
+
+--------------------------------------------------------------------------------
+
+Q9.
+How many transactions are currently in a non-terminal state(PENDING, P102, P203, or HOLD)? List each one with its TXN_ID, initiator, amount, and current status.
+
+[Answer goes here]
+
+--------------------------------------------------------------------------------
+
+Q10.
+A transaction was submitted with a missing amount field. Using data from
+the performance metrics and provider response logs, explain at which point
+in the pipeline the failure occurred and how you can tell.
+
+[Answer goes here]
+
+--------------------------------------------------------------------------------
+
+Q11.
+Which transactions were reversed between May 1 and May 4? What is the total INR value that was reversed across all four transactions?
+
+[Answer goes here]
+
+--------------------------------------------------------------------------------
+
+Q12.
+There is a data quality anomaly in the transaction ID of one record in the
+log file. Identify it. How would a case-sensitive lookup behave, and how
+should a robust system handle this?
+
+[Answer goes here]
+
+--------------------------------------------------------------------------------
+
+Q13.
+How many transactions required at least one retry and ultimately succeeded? List them, including the initial error code that triggered the retry and which provider handled each one.
+
+[Answer goes here]
+
+--------------------------------------------------------------------------------
+
+Q14.
+A user attempted to send money to themselves. Which transaction was it,
+what did the provider return, and what does this suggest about a missing
+validation step in the system?
+
+[Answer goes here]
+
+--------------------------------------------------------------------------------
+
+Q15.
+What is the highest-value transaction currently in a non-terminal state?
+According to the error code dictionary, what specific action should be taken
+for it — and does the time elapsed since it was created affect that action?
+
+[Answer goes here]
+
+--------------------------------------------------------------------------------
+
+Q16.
+On which date were the most unique transactions initiated? Provide a day-by-day count across all four days in the dataset.
+
+[Answer goes here]
+
+--------------------------------------------------------------------------------
+
+Q17.
+What is the difference between error codes F500, F502, and F503 according
+to the error dictionary? Which specific transactions in the dataset
+experienced each of these codes as an intermediate state before ultimately
+succeeding?
+
+[Answer goes here]
+
+--------------------------------------------------------------------------------
+
+Q18.
+According to the error code dictionary, what must the system do when it encounters a TIMEOUT status? Why is it dangerous to immediately mark a TIMEOUT transaction as FAILED, and which transactions in the dataset illustrate this risk?
+
+================================================================================
+  END OF QUERIES
+================================================================================
