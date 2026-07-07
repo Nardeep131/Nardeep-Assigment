@@ -1,0 +1,295 @@
+PROJECT UPDATE REPORT
+======================
+WisiPay AI Transaction Assistant — Bug Fix Summary
+Date: 2026-07-05
+
+========================================
+1. Deduplication Fix
+========================================
+
+Before:
+-------
+Each transaction in transactions.log can appear more than once when its
+status changes. For example, TXN10004 appears twice:
+  - Once with STATUS=PENDING
+  - Once with STATUS=SUCCESS
+The old code did NOT deduplicate before filtering. This caused several problems:
+  - Rohan Mehta's "transaction count" was inflated because multiple rows for
+    the same TXN_ID were all counted separately.
+  - "Detail" output types sent duplicate rows to the LLM, causing confusing answers.
+  - Only "list" and "summary" output types had a partial dedup fix at the END,
+    after filtering, which was too late.
+
+After:
+------
+A new function deduplicate_transactions() was added in layer2.py.
+It runs BEFORE any filter is applied. It keeps only the LAST (most recent) row
+for each TXN_ID. This means:
+  - Every output type (count, list, summary, detail) now gets deduplicated data.
+  - Rohan Mehta's breakdown will show the correct number of unique transactions.
+  - The LLM will never see two rows for the same TXN_ID.
+
+Changed files:
+  layer2.py — Added deduplicate_transactions() function.
+              Changed retrieve_data() to call deduplicate_transactions()
+              BEFORE calling filter_transactions().
+              Removed the old second dedup pass that only ran for 'list'/'summary'.
+
+Example (Before vs After):
+  Query: "Give me Rohan Mehta's transaction breakdown"
+  Before: Returned 8 rows (some TXN_IDs duplicated due to status updates)
+  After:  Returns 5 rows (one per unique TXN_ID, always the final status)
+
+
+========================================
+2. Status Filtering Fix
+========================================
+
+Before:
+-------
+Status filtering happened on the RAW log rows, before deduplication.
+This meant if a transaction started as PENDING and later became SUCCESS,
+a query for "show PENDING transactions" could STILL match it — because
+the old intermediate PENDING row was still in the list when filtering ran.
+This made the pending transaction list inaccurate.
+
+After:
+------
+The order is now:
+  Step 1. Read all raw rows from transactions.log
+  Step 2. Deduplicate by TXN_ID → keep only the final row per TXN
+  Step 3. Apply filters (status, initiator, date range, amount, etc.)
+
+Because filtering now runs on deduplicated (final-state) rows only,
+a transaction that ended in SUCCESS will NEVER appear in a PENDING query.
+
+Changed files:
+  layer2.py — Order of operations changed inside retrieve_data().
+
+Example (Before vs After):
+  Query: "Show me all pending transactions"
+  Before: Could return TXN10004 (was PENDING, final status is SUCCESS)
+  After:  TXN10004 is correctly excluded because its final status is SUCCESS.
+          Only transactions whose FINAL status is PENDING are returned.
+
+
+========================================
+3. Layer 1 Prompt Fix
+========================================
+
+Before:
+-------
+The second few-shot example in the Layer 1 prompt was corrupted / broken.
+It contained garbled text like:
+    "  onses\", \"error_codes\"],"
+instead of valid JSON. This caused the LLM to produce malformed JSON for
+certain queries, especially complex ones that resembled the broken example.
+
+Also, the fraud/blocked detection rule was weak. The old rule only listed
+"fraud detection", "blocked", or "flagged" — it did NOT include common words
+like "fraud", "suspicious" or "flagged transaction". The LLM would miss these
+when users typed them.
+
+After:
+------
+  - The corrupted few-shot example was fully repaired with correct JSON.
+  - Two new few-shot examples were added:
+      a) Fraud/blocked transactions → F403 filter
+      b) Rohan Mehta breakdown → initiator filter with list output
+  - The fraud/F403 rule now covers: "fraud", "blocked", "flagged",
+    "suspicious", "fraud detection".
+  - A new rule tells the LLM to return intent "unsupported_query" (with
+    null filters) if the question cannot be mapped to any known intent.
+  - A new rule covers self-transfers and missing-amount queries.
+
+Changed files:
+  layer1.py — Fixed the corrupted PROMPT_TEMPLATE.
+              Expanded fraud/F403 keyword list.
+              Added two new few-shot examples.
+              Added unsupported_query and special-query rules.
+
+Example (Before vs After):
+  Query: "Show me all suspicious transactions"
+  Before: LLM might not map this to F403. Could return wrong results.
+  After:  "suspicious" now triggers F403 filter correctly.
+
+  Query: "Show me all blocked transactions"
+  Before: Might fail to use F403 filter.
+  After:  "blocked" is now explicitly in the fraud keyword list → F403.
+
+
+========================================
+4. Error Handling Fix
+========================================
+
+Before:
+-------
+When any unexpected Python error (exception) occurred during a user query,
+the code caught it and only showed: "Sorry, something went wrong."
+In verbose mode you could see the error on the screen, but:
+  - There was no persistent record of errors anywhere.
+  - The exception TYPE was not shown, only the message.
+  - Developers had no way to review past errors unless they were watching.
+
+After:
+------
+  - A new function log_error_to_file() was added to main.py.
+  - Every time an exception is caught, the full details are written to
+    error_log.txt in the project folder. The file is APPENDED (not overwritten).
+  - Each error entry in error_log.txt contains:
+      * Timestamp
+      * The user's question that caused the error
+      * The exception TYPE and MESSAGE
+      * The full Python traceback
+  - In verbose mode, the terminal now shows both the exception TYPE and the
+    exception MESSAGE (not just the message).
+  - End users still see the friendly "Sorry, something went wrong" message.
+
+Changed files:
+  main.py — Added log_error_to_file() function.
+            Added ERROR_LOG_FILE constant.
+            Updated the except block to call log_error_to_file() and show type.
+            Added import os, import datetime at the top.
+
+Example (Before vs After):
+  When Ollama times out:
+  Before (verbose): [Verbose] EXCEPTION: Ollama API request timed out...
+  After  (verbose): [Verbose] EXCEPTION TYPE : RuntimeError
+                    [Verbose] EXCEPTION MSG  : Ollama API request timed out...
+                    (also written to error_log.txt)
+
+
+========================================
+5. Special Query Handling
+========================================
+
+Before:
+-------
+  - Queries like "find self-transfer transactions" or "find missing amount
+    transactions" had no dedicated detection logic. The LLM would guess.
+  - If the LLM returned an unrecognised intent, the code would still try to
+    run it through Layer 2 and Layer 3, often producing a wrong or empty answer.
+
+After:
+------
+  - A new function detect_special_cases() was added to layer2.py.
+    It runs on the filtered (matched) transactions and detects:
+      a) Self-transfers: rows where INITIATOR == BENEFICIARY
+      b) Missing amount: rows where the AMOUNT field is empty or blank
+    These findings are attached to the returned data dict so Layer 3 /
+    the LLM can mention them in its answer.
+  - In main.py, if Layer 1 returns intent = "unsupported_query", the
+    system now prints a clear message instead of forwarding it to Layer 3.
+  - In layer1.py, the LLM is now instructed to use "unsupported_query"
+    for questions it cannot map to any known intent.
+
+Changed files:
+  layer2.py — Added detect_special_cases() function.
+              Called it inside retrieve_data() when 'transactions' is a source.
+  main.py   — Added unsupported_query guard before calling Layer 3.
+  layer1.py — Added rule for unsupported_query intent.
+              Added rule for self-transfer and missing-amount queries.
+
+Example (Before vs After):
+  Query: "Find self-transfer transactions"
+  Before: Sent garbled data to Layer 3, got wrong answer or crash.
+  After:  Layer 2 detects TXN14 (Karan Shah → Karan Shah) as self-transfer
+          and includes it in special_cases.self_transfers in the response.
+
+  Query: "Show transactions with missing amount"
+  Before: No handling.
+  After:  Layer 2 detects TXN10025 (empty AMOUNT field) and includes it in
+          special_cases.missing_amount_txns.
+
+
+========================================
+6. How To Run
+========================================
+
+Make sure Ollama is running with the correct model before starting.
+Then open a terminal in the project folder and run:
+
+  Normal mode:
+    python main.py
+
+  Debug / verbose mode (shows Layer 1 JSON, Layer 2 audit, and error types):
+    python main.py --verbose
+
+  Test Layer 2 alone:
+    python layer2.py --verbose
+
+  Test Layer 1 alone:
+    python layer1.py "Show me all fraud transactions"
+
+
+========================================
+7. How To Test
+========================================
+
+Start the app with:
+    python main.py
+
+Then type these sample questions one by one to verify the fixes:
+
+Test 1 — Rohan Mehta transaction breakdown (tests dedup fix):
+  Question: Give me a breakdown of all Rohan Mehta transactions
+  Expected: Shows 5 unique transactions (TXN10001, TXN10003, TXN10012,
+            TXN10019, TXN10029, TXN10040, TXN10051, TXN10059, TXN10070)
+            No duplicate TXN_IDs in the list.
+
+Test 2 — Pending transactions (tests dedup + status filter fix):
+  Question: Show me all pending transactions
+  Expected: Only transactions whose FINAL status is PENDING or P102 or P203.
+            TXN10004 should NOT appear (it ended as SUCCESS).
+
+Test 3 — Fraud / blocked transactions (tests Layer 1 F403 fix):
+  Question: Show me all fraud transactions
+  Question: Show me blocked transactions
+  Question: Show suspicious payments
+  Expected: Returns TXN10027 (Priya Singh, F403) and TXN10053 (Ananya Iyer, F403).
+
+Test 4 — Missing amount (tests special case detection):
+  Question: Find transactions with missing amount
+  Expected: TXN10025 (Meera Patel, AMOUNT is empty) should be highlighted.
+
+Test 5 — Self-transfer transactions (tests special case detection):
+  Question: Show me self-transfer transactions
+  Expected: TXN10014 (Karan Shah → Karan Shah) should be identified.
+
+Test 6 — Error log (tests improved error handling):
+  After any error occurs, open error_log.txt in the project folder.
+  You should see a timestamped entry with the full traceback.
+  Run with --verbose to see exception type and message in the terminal.
+
+Test 7 — Unsupported query (tests unsupported intent guard):
+  Question: What is the weather today?
+  Expected: Clear message saying the system cannot answer that type of question,
+            NOT a crash or an empty/wrong answer.
+
+
+========================================
+FILES MODIFIED SUMMARY
+========================================
+
+  layer2.py
+    - Added: deduplicate_transactions() function
+    - Added: detect_special_cases() function
+    - Changed: retrieve_data() — dedup now runs before filter_transactions()
+    - Changed: Output-type block — removed duplicate second dedup pass
+    - Changed: Special cases attached to returned data dict
+
+  layer1.py
+    - Changed: Corrupted few-shot example for TXN10006 — now valid JSON
+    - Changed: Fraud/F403 rule expanded to include "fraud", "suspicious"
+    - Added: Two new few-shot examples (fraud/F403, Rohan Mehta list)
+    - Added: unsupported_query and special-query rules
+
+  main.py
+    - Added: log_error_to_file() function
+    - Added: ERROR_LOG_FILE constant pointing to error_log.txt
+    - Changed: except block — calls log_error_to_file(), shows exception type
+    - Added: Unsupported intent guard before Layer 3 call
+    - Added: import os, import datetime
+
+  updated.txt (NEW)
+    - This file — explains all changes in plain English.

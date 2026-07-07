@@ -19,7 +19,7 @@ from typing import Dict, Any
 OLLAMA_URL = "http://localhost:11434/api/generate"
 
 # MODEL_NAME: The specific name of the local model we are using for parsing.
-MODEL_NAME = "gemma4:31b-cloud"
+MODEL_NAME = "gemma4:31b-cloud"         
 
 # TIMEOUT_SECONDS: Maximum time (in seconds) we will wait for the local LLM to reply.
 TIMEOUT_SECONDS = 30
@@ -34,14 +34,14 @@ JSON Schema:
 {{
   "intent": "string",
   "filters": {{
-    "txn_id": null,
-    "initiator": null,
-    "beneficiary": null,
-    "status": null,
-    "date_from": null,
-    "date_to": null,
-    "amount_min": null,
-    "amount_max": null
+    "txn_id": null,        <-- Exact Transaction ID to look up (e.g. "TXN10039")
+    "initiator": null,     <-- Name or partial name of the payment sender
+    "beneficiary": null,   <-- Name or partial name of the payment receiver
+    "status": null,        <-- Transaction or error status (e.g. "FAILED", "F402", or a list)
+    "date_from": null,     <-- Start of date range (format: "YYYY-MM-DD")
+    "date_to": null,       <-- End of date range (format: "YYYY-MM-DD")
+    "amount_min": null,    <-- Minimum transaction amount (numeric)
+    "amount_max": null     <-- Maximum transaction amount (numeric)
   }},
   "sources": [],
   "output_type": "count | list | summary | detail"
@@ -54,14 +54,17 @@ Rules:
 - Identify the correct intent.
 - Determine the correct sources based on the required information.
 - Extract any mentioned filters (txn_id, initiator, beneficiary, status, date_from, date_to, amount_min, amount_max).
+  Filters are the search constraints — leave any filter as null if the user did not mention it.
 - the value of status can be only this values: 'SUCCESS', 'FAILED', 'PENDING', 'REVERSED', 'ACKNOWLEDGED', 'TIMEOUT', 'UNKNOWN', 'DECLINED', 'F400', 'F402', 'F403' use array.
 - If the question asks for a count, set "output_type" to "count".
 - If the question asks to list, set "output_type" to "list".
 - If asking why something failed, intent is "explain_error" and sources should likely be ["transactions", "provider_responses", "perf_metrics", "error_codes"].
 - If asking about timed out but eventually succeeded, intent is "timeout_then_success" and sources are ["transactions", "provider_responses", "perf_metrics"].
-- If asking about "transaction limit", set "status" filter to ["F402"] and sources to ["transactions", "error_codes"].
-- If asking about "fraud detection", "blocked", or "flagged" transactions, set "status" filter to ["F403"] and sources to ["transactions", "provider_responses", "error_codes"].
+- If the question uses words like "fraud", "blocked", "flagged", "suspicious", or "fraud detection", set "status" filter to ["F403"] and sources to ["transactions", "provider_responses", "error_codes"].
+- If asking about "transaction limit", "daily limit", "transfer limit", "limit exceeded", "exceeds limit", "over the limit", or similar limit/cap language, set "status" filter to ["F402"] and sources to ["transactions", "error_codes"].
 - If asking about "USD" or currency issues, set "status" filter to ["F400"] and sources to ["transactions", "provider_responses", "error_codes"].
+- If the question cannot be mapped to any known intent, still return valid JSON with intent set to "unsupported_query" and all filters as null.
+- If asking about self-transfers (sender == receiver) or missing amount fields, use intent "list_transactions" with the appropriate name filters.
 
 Few-Shot Examples:
 Q: How many unique transaction IDs are recorded in the system between May 1 and May 4, 2026?
@@ -75,9 +78,25 @@ Q: How many unique transaction IDs are recorded in the system between May 1 and 
 Q: What is the final status of TXN10006, and what concern does it raise?
 {{
   "intent": "lookup_transaction",
-  
-  onses", "error_codes"],
+  "filters": {{"txn_id": "TXN10006", "initiator": null, "beneficiary": null, "status": null, "date_from": null, "date_to": null, "amount_min": null, "amount_max": null}},
+  "sources": ["transactions", "provider_responses", "perf_metrics", "error_codes"],
   "output_type": "detail"
+}}
+
+Q: Show me all fraud or blocked transactions.
+{{
+  "intent": "list_transactions",
+  "filters": {{"txn_id": null, "initiator": null, "beneficiary": null, "status": ["F403"], "date_from": null, "date_to": null, "amount_min": null, "amount_max": null}},
+  "sources": ["transactions", "provider_responses", "error_codes"],
+  "output_type": "list"
+}}
+
+Q: Give me a breakdown of all Rohan Mehta transactions.
+{{
+  "intent": "list_transactions",
+  "filters": {{"txn_id": null, "initiator": "Rohan Mehta", "beneficiary": null, "status": null, "date_from": null, "date_to": null, "amount_min": null, "amount_max": null}},
+  "sources": ["transactions"],
+  "output_type": "list"
 }}
 
 Question: {question}
@@ -176,6 +195,9 @@ def generate_query(question: str) -> Dict[str, Any]:
         query_json = extract_json(raw_response)
         
         # Basic validation: ensure all three required root properties exist in the dictionary
+        # Validate that the parsed JSON contains the three required root keys.
+        # 'filters' must always be present so Layer 2 knows what constraints to apply.
+        # An absent 'filters' key would cause Layer 2 to crash with a KeyError.
         if "intent" not in query_json or "filters" not in query_json or "sources" not in query_json:
             raise ValueError("Parsed JSON does not match the required schema.")
             
