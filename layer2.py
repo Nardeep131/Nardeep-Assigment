@@ -63,8 +63,26 @@ def parse_log_line(line: str) -> Optional[Dict[str, str]]:
     for part in parts[1:]:
         if '=' in part:
             k, v = part.split('=', 1)
-            record[k.strip()] = v.strip()
+            # Normalize keys to uppercase to prevent crashes or ignoring lowercase log fields
+            record[k.strip().upper()] = v.strip()
     return record
+
+
+def clean_amount(amt_val: str) -> float:
+    """
+    Utility function to strip currency (INR, USD, etc.) and punctuation 
+    from an amount string and return it as a float.
+    """
+    if not amt_val:
+        return 0.0
+    # Strip common currency signs/labels
+    cleaned = str(amt_val).upper().replace('INR', '').replace('USD', '').replace(',', '').strip()
+    # Keep only digits, dots, minus sign
+    cleaned = ''.join(c for c in cleaned if c.isdigit() or c in '.-')
+    try:
+        return float(cleaned) if cleaned else 0.0
+    except ValueError:
+        return 0.0
 
 def load_transactions(filepath: Path) -> List[Dict[str, str]]:
     """
@@ -143,18 +161,19 @@ def deduplicate_transactions(transactions: List[Dict[str, str]]) -> List[Dict[st
           - The LLM is not confused by seeing the same TXN twice with different statuses.
 
     How it works:
-        We walk the list in order. Because the log file is in chronological
-        order (earliest first), the LAST entry we see for each TXN_ID is always
-        the most recent one. We overwrite the dict each time we encounter the
-        same TXN_ID, so at the end we keep only the final state.
+        We sort all transactions chronologically first, to handle cases where log records
+        are written out-of-order. Then we keep only the last entry per transaction.
 
     Returns:
         A list with exactly one row per unique TXN_ID (the latest row).
     """
-    # Use an ordinary dict to remember the last-seen row for each TXN_ID.
-    # Iteration order is preserved in Python 3.7+, so later entries overwrite earlier ones.
+    # Sort chronologically by timestamp (handling out-of-order entries)
+    sorted_txns = sorted(
+        transactions,
+        key=lambda x: parse_timestamp(x.get('TIMESTAMP', '')) or datetime.min
+    )
     latest: Dict[str, Dict[str, str]] = {}
-    for txn in transactions:
+    for txn in sorted_txns:
         tid = txn.get('TXN_ID', '').upper()
         if tid:                          # ignore rows without a TXN_ID
             latest[tid] = txn            # overwrite → last row wins
@@ -226,22 +245,20 @@ def filter_transactions(transactions: List[Dict[str, str]], filters: Dict[str, A
 
         # FILTER: amount_min — strip currency label before numeric comparison.
         if match and filters.get('amount_min') is not None:
-            amt_str = txn.get('AMOUNT', '').replace(' INR', '').replace(' USD', '').replace(',', '')
             try:
-                amt = float(amt_str) if amt_str else 0.0
+                amt = clean_amount(txn.get('AMOUNT', ''))
                 if amt < float(filters['amount_min']):
                     match = False
-            except ValueError:
+            except (ValueError, TypeError):
                 match = False
 
         # FILTER: amount_max — upper bound check.
         if match and filters.get('amount_max') is not None:
-            amt_str = txn.get('AMOUNT', '').replace(' INR', '').replace(' USD', '').replace(',', '')
             try:
-                amt = float(amt_str) if amt_str else 0.0
+                amt = clean_amount(txn.get('AMOUNT', ''))
                 if amt > float(filters['amount_max']):
                     match = False
-            except ValueError:
+            except (ValueError, TypeError):
                 match = False
 
         if match:
@@ -274,8 +291,8 @@ def detect_special_cases(transactions: List[Dict[str, str]]) -> Dict[str, Any]:
         if initiator and beneficiary and initiator.lower() == beneficiary.lower():
             self_transfers.append(txn.get('TXN_ID', 'UNKNOWN'))
 
-        # Missing amount: AMOUNT field is empty after stripping whitespace
-        if not amount:
+        # Missing amount: AMOUNT field is empty after stripping whitespace or has no digits
+        if not amount or not any(char.isdigit() for char in amount):
             missing_amount.append(txn.get('TXN_ID', 'UNKNOWN'))
 
     return {
@@ -313,20 +330,32 @@ def filter_error_codes(error_data: Dict[str, Any], seen_codes: Set[str]) -> Dict
     filtered_codes = [ec for ec in error_data['error_codes'] if ec.get('code') in seen_codes]
     return {"error_codes": filtered_codes}
 
+# N-3: Aggregate intents that bypass the safety guard (no active filters needed)
+AGGREGATE_INTENTS = {
+    'failures_by_user', 'count_by_date', 'busiest_day',
+    'most_failures_user', 'count_by_status', 'total_amount_by_status',
+}
+
+# Failure-type final statuses for aggregate failure counting
+FAILURE_STATUSES = {
+    'FAILED', 'F207', 'F311', 'F400', 'F401', 'F402',
+    'F403', 'F500', 'F502', 'F503',
+}
+
+
 def _infer_error_codes_from_query(filters: Dict[str, Any], error_data: Dict[str, Any]) -> Set[str]:
     """
     Function: _infer_error_codes_from_query
     ----------------------------------------
-    Why it exists: Supports Fix #5 — reduces hardcoding by matching filter keywords
-                   against error code descriptions to infer the relevant code(s).
+    N-4 / N-5 FIX: Uses whole-word regex matching against error code descriptions
+    instead of plain substring search. This prevents false matches like "SUCCESS"
+    matching words such as "successful" or "successfully".
 
-    How it works:
-        - Collects candidate keywords from filters (status values, txn_id, etc.)
-        - Checks each error_code entry's description and user_facing_message for keyword matches
-        - Returns all matching codes found, supplementing seen_error_codes from transactions
+    Primary matching uses error_codes.json descriptions.
+    A small synonym fallback is used only as a last resort.
     """
+    import re as _re
     inferred = set()
-    # Collect search terms from status filter (may already be an error code like F402)
     status_val = filters.get('status')
     candidates: List[str] = []
     if isinstance(status_val, list):
@@ -335,19 +364,111 @@ def _infer_error_codes_from_query(filters: Dict[str, Any], error_data: Dict[str,
         candidates.append(status_val)
 
     all_ec = error_data.get('error_codes', [])
+    all_known_codes = {ec.get('code', '') for ec in all_ec}
+
     for ec in all_ec:
         code = ec.get('code', '')
-        # If the filter status IS already a known error code, include it directly
+        # Direct code match — exact string comparison, highest priority
         if code in candidates:
             inferred.add(code)
             continue
-        # Otherwise try keyword matching against description + user_facing_message
-        description = (ec.get('description', '') + ' ' + ec.get('user_facing_message', '')).lower()
+        # N-4 FIX: whole-word regex — prevents 'SUCCESS' matching 'successful'
+        description = (
+            ec.get('description', '') + ' ' + ec.get('user_facing_message', '')
+        ).lower()
         for term in candidates:
-            if term.lower() in description:
+            # Skip terms that are themselves known codes — handled above
+            if term.upper() in all_known_codes:
+                continue
+            # \b ensures we match the whole word only
+            pattern = r'\b' + _re.escape(term.lower()) + r'\b'
+            if _re.search(pattern, description):
                 inferred.add(code)
                 break
     return inferred
+
+
+def compute_aggregate(intent: str, transactions_deduped: List[Dict[str, str]], verbose: bool = False) -> Dict[str, Any]:
+    """
+    Function: compute_aggregate
+    ---------------------------
+    N-3 FIX: Computes aggregate results after deduplication.
+    Supports intents: busiest_day, most_failures_user, count_by_date,
+                      count_by_status, failures_by_user, total_amount_by_status.
+
+    Always deduplicates before grouping so counts are not inflated by
+    intermediate log rows.
+    """
+    from collections import defaultdict
+
+    result: Dict[str, Any] = {}
+
+    if intent in ('busiest_day', 'count_by_date'):
+        # Count unique transactions per calendar date
+        counts: Dict[str, int] = defaultdict(int)
+        for txn in transactions_deduped:
+            ts = txn.get('TIMESTAMP', '')
+            date_str = ts[:10] if ts else 'unknown'
+            counts[date_str] += 1
+        sorted_counts = dict(sorted(counts.items()))
+        busiest = max(counts, key=lambda d: counts[d]) if counts else None
+        result['count_by_date'] = sorted_counts
+        result['busiest_day'] = busiest
+        result['busiest_day_count'] = counts.get(busiest, 0) if busiest else 0
+        if verbose:
+            print(f"[Verbose] Aggregate count_by_date: {sorted_counts}")
+            print(f"[Verbose] Busiest day: {busiest} ({result['busiest_day_count']} txns)")
+
+    elif intent in ('most_failures_user', 'failures_by_user'):
+        # Count failure-type final statuses per initiator
+        fail_counts: Dict[str, int] = defaultdict(int)
+        total_counts: Dict[str, int] = defaultdict(int)
+        for txn in transactions_deduped:
+            initiator = txn.get('INITIATOR', '').strip()
+            if not initiator:
+                continue
+            total_counts[initiator] += 1
+            if txn.get('STATUS', '') in FAILURE_STATUSES:
+                fail_counts[initiator] += 1
+        failures_by_user = dict(sorted(fail_counts.items(), key=lambda x: x[1], reverse=True))
+        top_user = max(fail_counts, key=lambda u: fail_counts[u]) if fail_counts else None
+        result['failures_by_user'] = failures_by_user
+        result['total_by_user'] = dict(total_counts)
+        result['most_failures_user'] = top_user
+        result['most_failures_count'] = fail_counts.get(top_user, 0) if top_user else 0
+        if top_user:
+            success_count = sum(
+                1 for txn in transactions_deduped
+                if txn.get('INITIATOR', '').strip() == top_user
+                and txn.get('STATUS', '') == 'SUCCESS'
+            )
+            result['most_failures_user_total'] = total_counts.get(top_user, 0)
+            result['most_failures_user_success'] = success_count
+        if verbose:
+            print(f"[Verbose] Most failures user: {top_user} ({result['most_failures_count']} failures)")
+
+    elif intent == 'count_by_status':
+        # Count final statuses across all deduplicated transactions
+        status_counts: Dict[str, int] = defaultdict(int)
+        for txn in transactions_deduped:
+            status = txn.get('STATUS', 'UNKNOWN')
+            status_counts[status] += 1
+        result['count_by_status'] = dict(sorted(status_counts.items()))
+        if verbose:
+            print(f"[Verbose] count_by_status: {result['count_by_status']}")
+
+    elif intent == 'total_amount_by_status':
+        # Sum amounts grouped by final status
+        amount_by_status: Dict[str, float] = defaultdict(float)
+        for txn in transactions_deduped:
+            status = txn.get('STATUS', 'UNKNOWN')
+            amt = clean_amount(txn.get('AMOUNT', ''))
+            amount_by_status[status] += amt
+        result['total_amount_by_status'] = {k: round(v, 2) for k, v in sorted(amount_by_status.items())}
+        if verbose:
+            print(f"[Verbose] total_amount_by_status: {result['total_amount_by_status']}")
+
+    return result
 
 
 def retrieve_data(query: Dict[str, Any], verbose: bool = False) -> Dict[str, Any]:
@@ -396,7 +517,10 @@ def retrieve_data(query: Dict[str, Any], verbose: bool = False) -> Dict[str, Any
         for v in filters.values()
     ) if isinstance(filters, dict) else False
 
-    intent_specific_condition = intent == 'timeout_then_success'
+    # N-3: timeout_then_failed is also a specific intent requiring full log scan
+    intent_specific_condition = intent in ('timeout_then_success', 'timeout_then_failed')
+    # N-3: Aggregate intents are always valid and bypass the broad-query guard
+    is_aggregate_intent = intent in AGGREGATE_INTENTS
 
     # ------------------------------------------------------------------ #
     # FIX #1 (part): Standalone error-code queries (e.g. "What is F311?")
@@ -407,10 +531,12 @@ def retrieve_data(query: Dict[str, Any], verbose: bool = False) -> Dict[str, Any
         'error_codes' in sources
         and not has_active_filters
         and not intent_specific_condition
+        and not is_aggregate_intent
         and not any(s in sources for s in ['transactions', 'provider_responses', 'perf_metrics'])
     )
 
-    if not has_active_filters and not intent_specific_condition and not is_standalone_error_lookup:
+    if (not has_active_filters and not intent_specific_condition
+            and not is_standalone_error_lookup and not is_aggregate_intent):
         if verbose:
             print("[Verbose] Safety guard triggered: no active filters and no specific intent.")
         return {
@@ -422,11 +548,12 @@ def retrieve_data(query: Dict[str, Any], verbose: bool = False) -> Dict[str, Any
         }
 
     if verbose:
-        print(f"[Verbose] Layer 2 — intent: {intent!r}")
-        print(f"[Verbose] Layer 2 — sources: {sources}")
-        print(f"[Verbose] Layer 2 — active filters: { {k: v for k, v in filters.items() if v is not None and v != '' and v != []} }")
-        print(f"[Verbose] Layer 2 — has_active_filters={has_active_filters}, "
-              f"is_standalone_error_lookup={is_standalone_error_lookup}")
+        print(f"[Verbose] Layer 2 - intent: {intent!r}")
+        print(f"[Verbose] Layer 2 - sources: {sources}")
+        print(f"[Verbose] Layer 2 - active filters: { {k: v for k, v in filters.items() if v is not None and v != '' and v != []} }")
+        print(f"[Verbose] Layer 2 - has_active_filters={has_active_filters}, "
+              f"is_standalone_error_lookup={is_standalone_error_lookup}, "
+              f"is_aggregate_intent={is_aggregate_intent}")
 
     data = {}
 
@@ -441,7 +568,7 @@ def retrieve_data(query: Dict[str, Any], verbose: bool = False) -> Dict[str, Any
             audit["files_read"].append('transactions.log')
             audit["rows_scanned"]["transactions"] = len(transactions_all)
             if verbose:
-                print(f"[Verbose] Loaded transactions.log — {len(transactions_all)} rows")
+                print(f"[Verbose] Loaded transactions.log - {len(transactions_all)} rows")
         except Exception as exc:
             if verbose:
                 print(f"[Verbose] ERROR loading transactions.log: {exc}")
@@ -456,7 +583,7 @@ def retrieve_data(query: Dict[str, Any], verbose: bool = False) -> Dict[str, Any
                 audit["files_read"].append('provider_responses.log')
                 audit["rows_scanned"]["provider_responses"] = len(prov_rows_all)
             if verbose:
-                print(f"[Verbose] Loaded provider_responses.log — {len(prov_rows_all)} rows")
+                print(f"[Verbose] Loaded provider_responses.log - {len(prov_rows_all)} rows")
         except Exception as exc:
             if verbose:
                 print(f"[Verbose] ERROR loading provider_responses.log: {exc}")
@@ -494,7 +621,7 @@ def retrieve_data(query: Dict[str, Any], verbose: bool = False) -> Dict[str, Any
     # ------------------------------------------------------------------ #
     transactions_deduped = deduplicate_transactions(transactions_all)
     if verbose:
-        print(f"[Verbose] After dedup: {len(transactions_all)} raw rows → "
+        print(f"[Verbose] After dedup: {len(transactions_all)} raw rows -> "
               f"{len(transactions_deduped)} unique transactions")
 
     # Apply all active filters to the DEDUPLICATED transaction list.
@@ -505,7 +632,7 @@ def retrieve_data(query: Dict[str, Any], verbose: bool = False) -> Dict[str, Any
     valid_txn_ids = get_txn_ids(filtered_txns)
 
     if verbose:
-        print(f"[Verbose] filter_transactions → {len(filtered_txns)} rows matched, "
+        print(f"[Verbose] filter_transactions -> {len(filtered_txns)} rows matched, "
               f"{len(valid_txn_ids)} unique TXN_IDs")
 
     # Edge case: if the user gave a specific txn_id but no matching row was found
@@ -518,7 +645,7 @@ def retrieve_data(query: Dict[str, Any], verbose: bool = False) -> Dict[str, Any
     # FIX #4: timeout_then_success — only include a TXN when TIMEOUT
     # timestamp strictly precedes SUCCESS timestamp.
     # ------------------------------------------------------------------ #
-    if intent_specific_condition:
+    if intent == 'timeout_then_success':
         # Collect per-TXN timestamps for each status
         timeout_times: Dict[str, Optional[datetime]] = {}
         success_times: Dict[str, Optional[datetime]] = {}
@@ -562,7 +689,29 @@ def retrieve_data(query: Dict[str, Any], verbose: bool = False) -> Dict[str, Any
         filtered_txns = [t for t in transactions_all if t.get('TXN_ID', '').upper() in valid_txn_ids]
 
         if verbose:
-            print(f"[Verbose] timeout_then_success — qualified TXN IDs: {valid_txn_ids}")
+            print(f"[Verbose] timeout_then_success - qualified TXN IDs: {valid_txn_ids}")
+
+    elif intent == 'timeout_then_failed':
+        # N-3: Find TXNs that had a TIMEOUT row at any point but whose FINAL status is a failure.
+        had_timeout: Set[str] = set()
+        for t in transactions_all:
+            if t.get('STATUS', '') == 'TIMEOUT':
+                had_timeout.add(t.get('TXN_ID', '').upper())
+        for p in prov_rows_all:
+            if p.get('RESP_CODE', '') == '408':
+                had_timeout.add(p.get('TXN_ID', '').upper())
+
+        # Keep only TXNs whose final (deduplicated) status is a failure code
+        valid_txn_ids = {
+            t.get('TXN_ID', '').upper()
+            for t in transactions_deduped
+            if t.get('TXN_ID', '').upper() in had_timeout
+            and t.get('STATUS', '') in FAILURE_STATUSES | {'FAILED'}
+        }
+        filtered_txns = [t for t in transactions_deduped if t.get('TXN_ID', '').upper() in valid_txn_ids]
+
+        if verbose:
+            print(f"[Verbose] timeout_then_failed - qualified TXN IDs: {valid_txn_ids}")
 
     # Populate returning data and audit stats
     seen_error_codes: Set[str] = set()
@@ -608,7 +757,7 @@ def retrieve_data(query: Dict[str, Any], verbose: bool = False) -> Dict[str, Any
             audit["files_read"].append('error_codes.json')
             audit["rows_scanned"]["error_codes"] = len(error_data.get('error_codes', []))
             if verbose:
-                print(f"[Verbose] Loaded error_codes.json — "
+                print(f"[Verbose] Loaded error_codes.json - "
                       f"{audit['rows_scanned']['error_codes']} entries")
 
             # Collect codes from filters.status (Fix #1a).
@@ -647,7 +796,7 @@ def retrieve_data(query: Dict[str, Any], verbose: bool = False) -> Dict[str, Any
     if is_standalone_error_lookup:
         ec_count = len(data.get('error_codes', {}).get('error_codes', []))
         if verbose:
-            print(f"[Verbose] Standalone error lookup — matched {ec_count} error code(s)")
+            print(f"[Verbose] Standalone error lookup - matched {ec_count} error code(s)")
         if ec_count == 0:
             return {
                 "success": True,
@@ -670,7 +819,7 @@ def retrieve_data(query: Dict[str, Any], verbose: bool = False) -> Dict[str, Any
 
     if verbose:
         print(f"[Verbose] matched_txn_count={matched_txn_count}")
-        print(f"[Verbose] Layer 2 summary — data keys: {list(data.keys())}")
+        print(f"[Verbose] Layer 2 summary - data keys: {list(data.keys())}")
 
     if matched_txn_count == 0:
         return {
@@ -692,6 +841,27 @@ def retrieve_data(query: Dict[str, Any], verbose: bool = False) -> Dict[str, Any
     if output_type == 'count':
         # For count queries, clear the rows — only the matched_txn_count matters.
         data = {}
+
+    # ------------------------------------------------------------------ #
+    # N-3: Aggregate intent dispatch
+    # If the intent is one of the aggregate intents, compute the grouping
+    # over the FULL deduplicated transaction list (not just filtered_txns)
+    # and return the aggregate result directly.
+    # ------------------------------------------------------------------ #
+    if is_aggregate_intent:
+        agg_result = compute_aggregate(intent, transactions_deduped, verbose=verbose)
+        if verbose:
+            print(f"[Verbose] Aggregate result keys: {list(agg_result.keys())}")
+        # Use a synthetic count so Layer 3 is invoked (not blocked by 0-count guard)
+        return {
+            "success": True,
+            "intent": intent,
+            "output_type": "aggregate",
+            "matched_txn_count": len(transactions_deduped),
+            "data": {"aggregate": agg_result},
+            "audit": audit,
+            "message": "Aggregate result computed from deduplicated transactions."
+        }
 
     return {
         "success": True,

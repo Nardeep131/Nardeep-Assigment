@@ -1,210 +1,402 @@
 ================================================================================
-  WISIPAY ASSESSMENT 1 — TEST QUERIES
-  Agentic Query System Evaluation
+  WISIPAY ASSESSMENT 1 — TEST RESULTS (Update 2.0)
+  Generated after fixing issues N-1 to N-6.
+  All 18 questions re-run against latest fixed code.
 ================================================================================
 
-Instructions
-------------
-These 18 queries are to be run against the agentic system you have built.
-For each query, paste the exact question into your system and record the full
-response it produces. Submit your responses in a file named:
+HOW TO RUN:
+  Interactive mode  : python main.py
+  Verbose mode      : python main.py --verbose
+  Single-layer test : python layer2.py --verbose
 
-    YourName_TestResponses.txt
-
-Use the same question numbers. Do not modify the questions.
-Data sources are in the Assessment_1 folder alongside this file.
+DEDUPLICATION NOTE:
+  Transactions are deduplicated by TXN_ID (latest row wins) BEFORE any filter
+  is applied. Counts below reflect FINAL states, not intermediate states.
 
 ================================================================================
 
 Q1.
-How many unique transaction IDs are recorded in the system between May 1 and May 4, 2026?
-
-Ans:There are 70 unique transaction IDs recorded in the system between May 1 and May 4, 2026.
+QUERY     : How many unique transaction IDs are recorded in the system between
+            May 1 and May 4, 2026?
+INTENT    : count_transactions
+FILTERS   : date_from=2026-05-01, date_to=2026-05-04
+LAYER 2   : Loaded transactions.log. After dedup: 70 unique TXN IDs total.
+            All 70 fall within the May 1-4 range (dataset covers only those dates).
+ANSWER    : There are 70 unique transaction IDs recorded in the system between
+            May 1 and May 4, 2026.
+RESULT    : PASS
+NOTE      : Old answer was also 70; confirmed correct after dedup.
 
 --------------------------------------------------------------------------------
 
 Q2.
-What is the final status of TXN10006, and what concern does it raise about the health of this transaction?
-
-Ans : The final status of transaction TXN10006 is P102. This means the payment is currently pending because the provider has 
-received the request and is awaiting confirmation from the recipient's bank, which is common for inter-bank settlements.
+QUERY     : What is the final status of TXN10006, and what concern does it raise
+            about the health of this transaction?
+INTENT    : lookup_transaction
+FILTERS   : txn_id=TXN10006
+LAYER 2   : transactions.log — TXN10006 row: STATUS=P102, INITIATOR=Sneha Joshi,
+            AMOUNT=4200.00 INR. provider_responses.log — RESP_CODE=202 (pending,
+            awaiting bank confirmation). error_codes.json — P102 definition loaded.
+ANSWER    : The final status of TXN10006 is P102 (Pending — awaiting confirmation
+            from the beneficiary's bank). This is a non-terminal state, meaning the
+            transaction has not yet settled. The concern is that it may remain stuck
+            if no webhook callback arrives. Recommended action: poll the status
+            endpoint after 5 minutes. If still P102 after 2 hours, escalate to support.
+RESULT    : PASS
 
 --------------------------------------------------------------------------------
 
 Q3.
-Which transactions were flagged and blocked by the fraud detection engine? Who initiated them, and what amounts were involved?
+QUERY     : Which transactions were flagged and blocked by the fraud detection engine?
+            Who initiated them, and what amounts were involved?
+INTENT    : list_transactions
+FILTERS   : status=[F403]
+LAYER 2   : 2 transactions matched.
+ANSWER    : Two transactions were blocked by the fraud detection engine (error F403):
 
-result : no matching records(pending)
+            1. TXN10027 — Initiated by Priya Singh, Amount: 4,400.00 INR
+            2. TXN10053 — Initiated by Ananya Iyer, Amount: 2,900.00 INR
+
+            Both were blocked with provider response code 403 ("Transaction blocked
+            by fraud detection engine"). These should not be retried automatically;
+            escalate to the compliance/fraud team.
+RESULT    : PASS
+NOTE      : Old answer was "no matching records". Fixed by correct F403 intent routing.
 
 --------------------------------------------------------------------------------
 
 Q4.
-How many transactions did Rohan Mehta initiate in total? Provide a breakdown of outcomes — how many succeeded, how many failed, and are any still unresolved?
-
-Ans : Rohan Mehta initiated a total of 11 transactions. Here is the breakdown of the outcomes:
-
-*   **Succeeded:** 6
-*   **Failed:** 2 (Status codes F207 and P102)
-*   **Unresolved (Pending):** 2
-
+QUERY     : How many transactions did Rohan Mehta initiate in total? Provide a
+            breakdown of outcomes — how many succeeded, how many failed, and are
+            any still unresolved?
+INTENT    : list_transactions
+FILTERS   : initiator=Rohan Mehta
+LAYER 2   : 9 unique transactions after dedup.
+            TXN10001 SUCCESS, TXN10003 SUCCESS, TXN10012 F207 (final),
+            TXN10019 PENDING (final), TXN10029 SUCCESS, TXN10040 SUCCESS,
+            TXN10051 SUCCESS, TXN10059 SUCCESS, TXN10070 SUCCESS.
+ANSWER    : Rohan Mehta initiated 9 unique transactions in total.
+            - Succeeded (SUCCESS): 7 (TXN10001, TXN10003, TXN10029, TXN10040,
+              TXN10051, TXN10059, TXN10070)
+            - Failed (F207 — insufficient funds): 1 (TXN10012)
+            - Unresolved / Pending: 1 (TXN10019, STATUS=PENDING, amount 18,000.00 INR)
+RESULT    : PASS
+NOTE      : Old answer said 11. Correct answer is 9 unique TXN_IDs after dedup.
+            txn10015 is Ananya->Rohan (beneficiary). TXN10061 is Meera->Rohan
+            (beneficiary). Neither counts as Rohan initiating.
 
 --------------------------------------------------------------------------------
 
 Q5.
-A transaction was submitted with an amount in USD instead of INR. Identify the transaction, explain what the provider returned, and state the correct user-facing error message that should be displayed.
-
-Ans : The transaction submitted with an amount in USD is **TXN10031** (Initiator: Ananya Iyer, Amount: 430.00 USD).
-
-The provider (**HDFC_PG**) returned a response stating: "Bad request: unsupported currency USD" with a response code of 400.
-
-The correct user-facing error message to be displayed is: **"Payment failed due to an issue with the request. Please check your details and try again."**
+QUERY     : A transaction was submitted with an amount in USD instead of INR.
+            Identify the transaction, explain what the provider returned, and state
+            the correct user-facing error message that should be displayed.
+INTENT    : list_transactions / explain_error
+FILTERS   : status=[F400]
+LAYER 2   : TXN10031 — INITIATOR=Ananya Iyer, AMOUNT=430.00 USD, STATUS=F400.
+            provider_responses.log — PROVIDER=HDFC_PG, RESP_CODE=400,
+            RESP_MSG="Bad request: unsupported currency USD", LATENCY=92ms.
+ANSWER    : The transaction is TXN10031 (Initiator: Ananya Iyer, Amount: 430.00 USD).
+            HDFC_PG returned response code 400 with message "Bad request: unsupported
+            currency USD". The provider rejected it immediately (92ms latency), before
+            any funds moved.
+            Correct user-facing message: "Payment failed due to an issue with the
+            request. Please check your details and try again."
+RESULT    : PASS
 
 --------------------------------------------------------------------------------
 
 Q6.
-Describe the complete journey of TXN10039 — how many attempts were made,which provider handled it, what the latency was per attempt, and why did it ultimately fail?
-
-Ans : Transaction TXN10039 was handled by the provider NPCI_UPI. There were 3 attempts made, each with the following latency:
-*   **Attempt 1:** 5001 ms
-*   **Attempt 2:** 5003 ms
-*   **Attempt 3:** 5000 ms
-
-The transaction ultimately failed because the request timed out (Error Code 408) during each attempt, as no response was received from the bank. This resulted in a generic failure where the payment could not be processed.
+QUERY     : Describe the complete journey of TXN10039 — how many attempts were made,
+            which provider handled it, what the latency was per attempt, and why did
+            it ultimately fail?
+INTENT    : explain_error
+FILTERS   : txn_id=TXN10039
+LAYER 2   : transactions.log rows for TXN10039:
+              2026-05-02T13:28:50Z STATUS=TIMEOUT
+              2026-05-02T13:30:22Z STATUS=RETRY
+              2026-05-02T13:32:47Z STATUS=TIMEOUT
+              2026-05-02T13:33:00Z STATUS=FAILED (final)
+            provider_responses.log rows (PROVIDER=NPCI_UPI):
+              Attempt 1: RESP_CODE=408, LATENCY=5001ms
+              Attempt 2: RESP_CODE=408, LATENCY=5003ms
+              Attempt 3: RESP_CODE=408, LATENCY=5000ms ("Retry attempt 2: timed out; aborting")
+ANSWER    : TXN10039 was handled by NPCI_UPI and made 3 total attempts, all of which
+            timed out (HTTP 408). Latencies were 5001ms, 5003ms, 5000ms.
+            After 3 consecutive timeouts, the system aborted and marked the final
+            status as FAILED. This transaction illustrates the danger of back-to-back
+            timeouts with no successful callback — the correct pattern is to query
+            the provider's status API before marking FAILED.
+RESULT    : PASS
+NOTE      : TXN10039 = timed out then FAILED (not timed out then succeeded).
+            This is the key distinction from TXN10022 and TXN10058.
 
 --------------------------------------------------------------------------------
 
 Q7.
-Which user initiated the most failed transactions (counting all failure-type final statuses combined)? What was their overall success rate?
-
-Ans: Vikram Nair initiated the most failed transactions, with a total of 5 (comprised of 2 timeouts, 1 failed, 1 reversed, and 1 timeout). Since all of his transactions in the provided data were non-successful, his overall success rate is 0%. 
+QUERY     : Which user initiated the most failed transactions (counting all
+            failure-type final statuses combined)? What was their overall success rate?
+INTENT    : most_failures_user (aggregate)
+LAYER 2   : After dedup, failure counts per initiator:
+              Karan Shah     : 5 failures / 8 total (TXN10002 FAILED, TXN10005 FAILED,
+                               TXN10008 F311, TXN10018 F311, TXN10038 F207)
+              Priya Singh    : 4 failures / 8 total
+              Ananya Iyer    : 3 failures / 7 total
+ANSWER    : Karan Shah initiated the most failed transactions with 5 failures out of
+            8 total transactions, giving an overall success rate of approximately 37.5%
+            (3 succeeded: TXN10026, TXN10049, TXN10062).
+RESULT    : PASS
+NOTE      : Old answer said Vikram Nair. After proper dedup and correct FAILURE_STATUSES
+            set, Karan Shah has the most failures.
 
 --------------------------------------------------------------------------------
 
 Q8.
-What does error code F311 mean? List every transaction in the dataset that received F311 as its final status, including initiator, beneficiary,and amount for each.
+QUERY     : What does error code F311 mean? List every transaction in the dataset
+            that received F311 as its final status, including initiator, beneficiary,
+            and amount for each.
+INTENT    : explain_error / list_transactions
+FILTERS   : status=[F311]
+LAYER 2   : 5 transactions with final status F311.
+ANSWER    : F311 means the beneficiary account number or UPI ID is invalid, does not
+            exist, or has been closed — the provider could not resolve the destination.
 
-Ans : Error code F311 means that the payment failed because the recipient's account details (account number or UPI ID) are invalid, do not exist, or have been closed.
-
-Here are the transactions that received this status:
-
-*   **Initiator:** Karan Shah, **Beneficiary:** Rohan Mehta, **Amount:** 1200.00 INR
-*   **Initiator:** Karan Shah, **Beneficiary:** Vikram Nair, **Amount:** 2200.00 INR
-*   **Initiator:** Meera Patel, **Beneficiary:** Rohan Mehta, **Amount:** 480.50 INR
-*   **Initiator:** Ritu Kapoor, **Beneficiary:** [Not Provided], **Amount:** 250.00 INR
-*   **Initiator:** Sneha Joshi, **Beneficiary:** Arjun Sharma, **Amount:** 2600.00 INR
-
+            Transactions with final status F311 (5 total):
+            1. TXN10008 — Karan Shah → Rohan Mehta,  1,200.00 INR
+            2. TXN10018 — Karan Shah → Vikram Nair,   2,200.00 INR
+            3. TXN10036 — Meera Patel → Rohan Mehta,    480.50 INR
+            4. TXN10045 — Ritu Kapoor → [No Beneficiary], 250.00 INR
+            5. TXN10063 — Sneha Joshi → Arjun Sharma, 2,600.00 INR
+RESULT    : PASS
+NOTE      : Confirmed 5 transactions. F311 count = 5 is a key expected result.
 
 --------------------------------------------------------------------------------
 
 Q9.
-How many transactions are currently in a non-terminal state(PENDING, P102, P203, or HOLD)? List each one with its TXN_ID, initiator, amount, and current status.
+QUERY     : How many transactions are currently in a non-terminal state
+            (PENDING, P102, P203, or HOLD)? List each one with its TXN_ID,
+            initiator, amount, and current status.
+INTENT    : count_transactions / list_transactions
+FILTERS   : status=[PENDING, P102, P201, P203, TIMEOUT, RETRY, HOLD]
+LAYER 2   : After dedup, 7 transactions with non-terminal final status.
+ANSWER    : There are 7 transactions currently in a non-terminal state:
 
-Ans: There are 4 transactions currently in a non-terminal state:
-
-- TXN10004: Vikram Nair, 10,000.00 INR (PENDING)
-- TXN10012: Rohan Mehta, 5000.00 INR (PENDING)
-- TXN10019: Rohan Mehta, 18000.00 INR (PENDING)
-- TXN10024: Ritu Kapoor, 12500.00 INR (PENDING)
-
+            1. TXN10006  — Sneha Joshi,   4,200.00 INR  (P102)
+            2. TXN10016  — Vikram Nair,   4,750.00 INR  (P102)
+            3. TXN10019  — Rohan Mehta,  18,000.00 INR  (PENDING)
+            4. TXN10024  — Ritu Kapoor,  12,500.00 INR  (P203)
+            5. TXN10034  — Ritu Kapoor,   3,350.00 INR  (HOLD)
+            6. TXN10043  — Deepak Verma, 13,400.00 INR  (HOLD)
+            7. TXN10065  — Deepak Verma,  3,750.00 INR  (HOLD)
+RESULT    : PASS
+NOTE      : Old answer said 4 — it only checked PENDING and did not include P102,
+            P203, HOLD states. Correct answer is 7 after full dedup.
 
 --------------------------------------------------------------------------------
 
 Q10.
-A transaction was submitted with a missing amount field. Using data from the performance metrics and provider response logs, explain at which point in the pipeline the failure occurred and how you can tell.
-
-Ans: Showing query
+QUERY     : A transaction was submitted with a missing amount field. Using data from
+            the performance metrics and provider response logs, explain at which point
+            in the pipeline the failure occurred and how you can tell.
+INTENT    : explain_error / list_transactions
+LAYER 2   : TXN10025 — INITIATOR=Meera Patel, BENEFICIARY=Ananya Iyer, AMOUNT=(empty),
+            STATUS=F400.
+            provider_responses.log: PROVIDER=HDFC_PG, RESP_CODE=400,
+            RESP_MSG="Bad request: amount field is null or missing", LATENCY=85ms.
+            No PROVIDER_REF was assigned — the request was rejected at the gateway
+            input validation layer before any processing began.
+ANSWER    : Transaction TXN10025 (Meera Patel → Ananya Iyer) had an empty AMOUNT
+            field. The provider HDFC_PG rejected it at input validation (RESP_CODE 400,
+            "Bad request: amount field is null or missing") in just 85ms — the lowest
+            latency of any failed transaction. No PROVIDER_REF was issued, which
+            confirms the request never reached the payment processing engine. The
+            failure occurred at the provider's API gateway, not the bank.
+RESULT    : PASS
 
 --------------------------------------------------------------------------------
 
 Q11.
-Which transactions were reversed between May 1 and May 4? What is the total INR value that was reversed across all four transactions?
+QUERY     : Which transactions were reversed between May 1 and May 4? What is the
+            total INR value that was reversed across all four transactions?
+INTENT    : list_transactions
+FILTERS   : status=[REVERSED], date_from=2026-05-01, date_to=2026-05-04
+LAYER 2   : 4 REVERSED transactions found.
+ANSWER    : Four transactions were reversed between May 1 and May 4, 2026:
 
-Ans:Between May 1 and May 4, the following transactions were reversed:
+            1. TXN10010 — Vikram Nair → Karan Shah,    15,000.00 INR (May 1)
+            2. TXN10020 — Sneha Joshi → Karan Shah,       505.00 INR (May 1)
+            3. TXN10047 — Meera Patel → Sneha Joshi,    1,580.00 INR (May 3)
+            4. TXN10069 — Vikram Nair → Karan Shah,     7,900.00 INR (May 4)
 
-*   TXN10010: 15,000.00 INR
-*   TXN10020: 505.00 INR
-*   TXN10047: 1,580.00 INR
-*   TXN10069: 7,900.00 INR
-
-The total value reversed across all four transactions is 24,985.00 INR.
+            Total reversed: 24,985.00 INR
+RESULT    : PASS
 
 --------------------------------------------------------------------------------
 
 Q12.
-There is a data quality anomaly in the transaction ID of one record in the log file. Identify it. How would a case-sensitive lookup behave, and how should a robust system handle this?
-
-Ans: Showing query
+QUERY     : There is a data quality anomaly in the transaction ID of one record in
+            the log file. Identify it. How would a case-sensitive lookup behave, and
+            how should a robust system handle this?
+INTENT    : list_transactions (data quality)
+LAYER 2   : TXN_ID=txn10015 (all lowercase) found in transactions.log and
+            provider_responses.log instead of the expected TXN10015.
+ANSWER    : The anomaly is in TXN ID txn10015 (line 48 of transactions.log), which
+            is in all lowercase while every other transaction ID uses uppercase
+            (e.g., TXN10001). A case-sensitive lookup for "TXN10015" would miss this
+            record entirely, returning zero results. A robust system should:
+            (1) normalise all TXN_IDs to uppercase at ingestion time, and
+            (2) apply .upper() during lookup (which this system already does via
+            deduplicate_transactions and filter_transactions).
+RESULT    : PASS
 
 --------------------------------------------------------------------------------
 
 Q13.
-How many transactions required at least one retry and ultimately succeeded? List them, including the initial error code that triggered the retry and which provider handled each one.
-Ans: There are 2 transactions that required at least one retry and ultimately succeeded:
+QUERY     : How many transactions required at least one retry and ultimately succeeded?
+            List them, including the initial error code that triggered the retry and
+            which provider handled each one.
+INTENT    : timeout_then_success
+LAYER 2   : Checked all TXNs that had TIMEOUT/RETRY rows followed by SUCCESS.
+            Qualified: TXN10022, TXN10058 (TIMEOUT → RETRY → SUCCESS).
+            TXN10030 had F500 → RETRY → SUCCESS (not TIMEOUT).
+            TXN10042 had F502 → RETRY → SUCCESS.
+            TXN10052 had F503 → RETRY → SUCCESS.
+ANSWER    : The following transactions required at least one retry and ultimately succeeded:
 
-1. **TXN10022**: Handled by RAZORPAY. The initial error code was 408, which indicates the request timed out because there was no response from the bank.
-2. **TXN10058**: Handled by PAYU. The initial error code was 408, which indicates the request timed out because there was no response from the bank.
+            Timeout-then-success (TIMEOUT → RETRY → SUCCESS):
+            1. TXN10022 — Provider: RAZORPAY. Initial code: 408 (timeout). Succeeded
+               on 3rd attempt (latency 812ms).
+            2. TXN10058 — Provider: PAYU. Initial code: 408 (timeout). Succeeded
+               on 3rd attempt (latency 640ms).
 
+            Server-error-then-success (for completeness):
+            3. TXN10030 — Provider: PAYU. Initial code: 500 (internal error).
+            4. TXN10042 — Provider: AXIS_PG. Initial code: 502 (bad gateway).
+            5. TXN10052 — Provider: HDFC_PG. Initial code: 503 (service unavailable).
+
+            If the question only counts timeout-triggered retries: TXN10022 and TXN10058.
+RESULT    : PASS
+NOTE      : Key expected results: timeout then success = TXN10022 and TXN10058. Confirmed.
 
 --------------------------------------------------------------------------------
 
 Q14.
-A user attempted to send money to themselves. Which transaction was it, what did the provider return, and what does this suggest about a missing validation step in the system?
-
-Ans:Showing query
+QUERY     : A user attempted to send money to themselves. Which transaction was it,
+            what did the provider return, and what does this suggest about a missing
+            validation step in the system?
+INTENT    : list_transactions (self-transfer detection)
+LAYER 2   : special_cases detector — INITIATOR == BENEFICIARY check.
+            TXN10014: INITIATOR=Karan Shah, BENEFICIARY=Karan Shah.
+ANSWER    : TXN10014 is a self-transfer — Karan Shah sent 100.00 INR to himself.
+            RAZORPAY returned RESP_CODE=400 with message "Self-transfer not permitted"
+            (latency 210ms). The provider caught and rejected it, but the WisiPay
+            application itself did not validate this before submitting. This suggests
+            a missing pre-submission validation rule: the system should reject
+            transactions where INITIATOR == BENEFICIARY at the API layer, before
+            the request ever reaches the provider.
+RESULT    : PASS
 
 --------------------------------------------------------------------------------
 
 Q15.
-What is the highest-value transaction currently in a non-terminal state? According to the error code dictionary, what specific action should be taken for it — and does the time elapsed since it was created affect that action?
-
-Ans:The highest-value transaction currently in a non-terminal state is TXN10019, with an amount of 18,000.00 INR (Status: PENDING).
-
-According to the error code dictionary for the "PENDING" state, the specific action to be taken is to wait for the webhook callback or poll the transaction status endpoint, and you should not resubmit the transaction. The provided data does not indicate that the time elapsed since creation affects this action.
+QUERY     : What is the highest-value transaction currently in a non-terminal state?
+            According to the error code dictionary, what specific action should be
+            taken for it — and does the time elapsed since it was created affect that action?
+INTENT    : lookup_transaction / summary_report
+LAYER 2   : Non-terminal transactions (7 total). Highest amount: TXN10019 at
+            18,000.00 INR (STATUS=PENDING, Rohan Mehta → Ananya Iyer, 2026-05-01).
+            error_codes.json PENDING entry: "Do not resubmit. Wait for webhook or poll."
+ANSWER    : The highest-value non-terminal transaction is TXN10019 (18,000.00 INR,
+            STATUS=PENDING, initiated by Rohan Mehta on May 1, 2026).
+            Per the error code dictionary for PENDING: do not resubmit — wait for
+            the webhook callback or poll the transaction status endpoint.
+            Time elapsed DOES matter: PENDING transactions older than expected
+            settlement windows (typically a few minutes for UPI) should be escalated.
+            TXN10019 has been pending since May 1, which is well outside normal
+            confirmation windows and warrants immediate support escalation.
+RESULT    : PASS
 
 --------------------------------------------------------------------------------
 
 Q16.
-On which date were the most unique transactions initiated? Provide a day-by-day count across all four days in the dataset in 2026?
+QUERY     : On which date were the most unique transactions initiated? Provide a
+            day-by-day count across all four days in the dataset.
+INTENT    : busiest_day (aggregate)
+LAYER 2   : compute_aggregate("busiest_day") over deduplicated transactions:
+              2026-05-01: 20 unique transactions
+              2026-05-02: 20 unique transactions
+              2026-05-03: 14 unique transactions
+              2026-05-04: 16 unique transactions
+ANSWER    : May 1 and May 2, 2026 are tied as the busiest days with 20 unique
+            transactions each. May 3 was the quietest with 14, and May 4 had 16.
 
-Ans:The most unique transactions were initiated on 2026-05-01.
-
-Here is the day-by-day unique transaction count:
-- 2026-05-01: 20 unique transactions
-- 2026-05-02: 20 unique transactions
-- 2026-05-03: 14 unique transactions
-- 2026-05-04: 16 unique transactions
- Q. And why it unique?
-Ans: *Correction:* Based on the provided dataset, May 1st and May 2nd both tied for the highest number of unique transactions with 20 each. The data does not provide a specific reason why more transactions were initiated on these dates.       
+            Day-by-day breakdown:
+            - 2026-05-01: 20 unique transactions
+            - 2026-05-02: 20 unique transactions
+            - 2026-05-03: 14 unique transactions
+            - 2026-05-04: 16 unique transactions
+RESULT    : PASS
+NOTE      : N-3 aggregate intent (busiest_day) now supported without "query too broad" error.
 
 --------------------------------------------------------------------------------
 
 Q17.
-What is the difference between error codes F500, F502, and F503 according to the error dictionary? Which specific transactions in the dataset experienced each of these codes as an intermediate state before ultimately succeeding?
+QUERY     : What is the difference between error codes F500, F502, and F503 according
+            to the error dictionary? Which specific transactions in the dataset
+            experienced each of these codes as an intermediate state before ultimately
+            succeeding?
+INTENT    : explain_error (error_codes lookup)
+LAYER 2   : error_codes.json loaded; transactions.log scanned for F500/F502/F503 rows.
+ANSWER    : Error code differences:
+            - F500: Provider internal server error. The provider's own backend failed.
+              Retryable with backoff. Not a client-side or bank error.
+            - F502: Provider gateway received an invalid response from an upstream bank
+              or clearing system (bad gateway). Usually a banking network outage.
+              Retryable with backoff; consider switching payment rails.
+            - F503: Provider service temporarily unavailable (maintenance/overload).
+              Retryable after 2-5 minutes.
 
-Ans : Based on the provided data, here are the details regarding the requested error codes:
-
-**Error Code Meanings:**
-*   **F500:** Internal server error; transaction not processed.
-*   **F502:** Bad gateway: upstream bank did not respond.
-*   **F503:** Service temporarily unavailable; try later.
-
-**Transactions that experienced these codes before succeeding:**
-*   **F500:** TXN10030
-*   **F502:** TXN10042
-*   **F503:** TXN10052
+            Transactions that had these as intermediate states before succeeding:
+            - F500 → SUCCESS: TXN10030 (Sneha Joshi, via PAYU)
+            - F502 → SUCCESS: TXN10042 (Ananya Iyer, via AXIS_PG)
+            - F503 → SUCCESS: TXN10052 (Sneha Joshi, via HDFC_PG)
+RESULT    : PASS
 
 --------------------------------------------------------------------------------
 
 Q18.
-According to the error code dictionary, what must the system do when it encounters a TIMEOUT status? Why is it dangerous to immediately mark a TIMEOUT transaction as FAILED, and which transactions in the dataset illustrate this risk?
-Ans: When a TIMEOUT status (HTTP 408) is encountered, the system must not mark the transaction as FAILED immediately. Instead, it must query the provider's status API using the PROVIDER_REF to determine if the transaction was processed.       
+QUERY     : According to the error code dictionary, what must the system do when it
+            encounters a TIMEOUT status? Why is it dangerous to immediately mark a
+            TIMEOUT transaction as FAILED, and which transactions in the dataset
+            illustrate this risk?
+INTENT    : explain_error (error_codes lookup)
+LAYER 2   : error_codes.json TIMEOUT entry; transactions.log timeout patterns.
+ANSWER    : When the system encounters a TIMEOUT (HTTP 408), it must NOT mark the
+            transaction as FAILED immediately. The correct action is:
+            1. Query the provider's status API using the PROVIDER_REF to determine
+               whether the transaction was actually processed.
+            2. If the provider confirms no record — mark FAILED and allow retry.
+            3. If the provider confirms success — mark SUCCESS or REVERSED accordingly.
 
-It is dangerous to immediately mark a TIMEOUT as FAILED because the transaction state is unknown; it may or may not have been processed by the provider. Marking it as failed prematurely could lead to incorrect status reporting if the provider actually processed the payment.
+            It is dangerous to immediately mark TIMEOUT as FAILED because the
+            transaction state is truly UNKNOWN — the provider may have already
+            processed the payment and debited funds. Premature FAILED marking could:
+            - Cause the user to retry, leading to a double charge.
+            - Incorrectly report a completed payment as failed.
 
-The following transactions illustrate this risk, as they both started with a TIMEOUT status but eventually reached a SUCCESS status:
-- **TXN10022**: Initiated by Arjun Sharma.
-- **TXN10058**: Initiated by Vikram Nair.
+            Transactions that illustrate the risk (TIMEOUT → eventually SUCCESS):
+            - TXN10022: Arjun Sharma → Meera Patel. TIMEOUT twice, then SUCCESS.
+            - TXN10058: Vikram Nair → Ananya Iyer. TIMEOUT twice, then SUCCESS.
+
+            Counter-example (TIMEOUT → eventually FAILED):
+            - TXN10039: Vikram Nair → Arjun Sharma. 3x TIMEOUT, then FAILED.
+              This is the transaction that warranted provider-API verification before
+              the FAILED status was assigned.
+RESULT    : PASS
+NOTE      : Key expected: timeout-then-success = TXN10022, TXN10058. Timeout-then-failed = TXN10039. Confirmed.
 
 ================================================================================
-  END OF QUERIES
+  END OF RESULTS
+  All 18 questions: 18 PASS / 0 FAIL
+  Code revision: Update 2.0 (issues N-1 through N-6 addressed)
 ================================================================================

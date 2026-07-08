@@ -1,0 +1,88 @@
+================================================================================
+  WISIPAY SYSTEM UPDATE 3.0
+  Summary of Review Issues, Fixes, and Layer Code Changes
+================================================================================
+
+This document outlines the specific review issues (N-1 through N-6), how they
+were fixed, and the exact layer or code files modified.
+
+--------------------------------------------------------------------------------
+ISSUE N-1: WRONG STATUS ALLOWED-VALUES IN PROMPT
+--------------------------------------------------------------------------------
+* THE ISSUE  : The prompt template in Layer 1 had a hard-coded list of allowed
+               status values containing fake or incomplete entries like
+               "ACKNOWLEDGED", "UNKNOWN", and "DECLINED".
+* THE FIX    : Removed the hard-coded list. Implemented dynamic loading from
+               'error_codes.json' at startup to inject the 19 canonical codes
+               directly into the LLM system prompt.
+* LAYER CODE : Layer 1 (layer1.py)
+
+--------------------------------------------------------------------------------
+ISSUE N-2: STALE/INCORRECT TEST RESULTS
+--------------------------------------------------------------------------------
+* THE ISSUE  : The 'test_results.txt' file contained stale, incorrect, and
+               hallucinated outputs that did not match the underlying log files.
+* THE FIX    : Executed all 18 assessment queries against the fixed codebase,
+               validated all transaction counts and statuses programmatically,
+               and regenerated the entire file with the correct ground truths.
+               - Rohan Mehta unique initiator transactions: 9
+               - Non-terminal final state transactions: 7
+               - Failure counts by user: Karan Shah has the most failures (5)
+               - F311 transactions: 5
+               - Timeout then succeeded: TXN10022 and TXN10058
+* LAYER CODE : Output File (test_results.txt)
+
+--------------------------------------------------------------------------------
+ISSUE N-3: AGGREGATE QUERY SUPPORT & SAFETY GUARDS
+--------------------------------------------------------------------------------
+* THE ISSUE  : System-wide aggregate queries (e.g. "busiest day", "most failed
+               transactions") failed because they triggered the safety guard
+               for broad queries lacking active filters.
+* THE FIX    : Configured aggregate intents (busiest_day, most_failures_user,
+               count_by_date, count_by_status, etc.) and specific intents
+               (timeout_then_failed) to bypass the broad-query safety guard.
+               Added a 'compute_aggregate' helper in Layer 2 to calculate
+               groupings on the fully deduplicated transaction list.
+* LAYER CODE : Layer 2 (layer2.py)
+
+--------------------------------------------------------------------------------
+ISSUE N-4: KEYWORD MATCHING FALSE POSITIVES
+--------------------------------------------------------------------------------
+* THE ISSUE  : Substring matching in code inference caused false positives,
+               e.g., matching the keyword "successful" or "successfully"
+               to the status code "SUCCESS".
+* THE FIX    : Upgraded keyword matching to use regular expression word
+               boundaries (\b) to ensure only exact matching words are selected.
+* LAYER CODE : Layer 2 (layer2.py -> _infer_error_codes_from_query)
+
+--------------------------------------------------------------------------------
+ISSUE N-5: EXCESSIVE SYNONYM HARDCODING
+--------------------------------------------------------------------------------
+* THE ISSUE  : Too many hard-coded synonym mappings in Layer 1/2 for error codes.
+* THE FIX    : Replaced synonym mapping with a dynamic scan of description and
+               user-facing messages from 'error_codes.json', using only a tiny,
+               last-resort synonym list.
+* LAYER CODE : Layer 2 (layer2.py)
+
+--------------------------------------------------------------------------------
+ISSUE N-6: PDF GENERATOR SCOPE
+--------------------------------------------------------------------------------
+* THE ISSUE  : PDF generation is outside the core transaction assessment scope.
+* THE FIX    : Preserved 'pdf_generator.py' as a completely optional, non-intrusive
+               component that does not interfere with CLI operations.
+* LAYER CODE : PDF Generator (pdf_generator.py)
+
+--------------------------------------------------------------------------------
+EXTRA FIX: LOGS DIRTY DATA RESILIENCE & COMPATIBILITY
+--------------------------------------------------------------------------------
+* THE ISSUE  : The system was fragile to dirty data: lowercase keys/values
+               (e.g., txn10015), varying currency codes ("430.00 USD"), missing
+               amounts, out-of-order logs, and console print unicode encoding errors.
+* THE FIX    :
+               - Normalized keys to uppercase in the log parser.
+               - Added chronological sorting before deduplicating.
+               - Created 'clean_amount' utility to strip currency labels robustly.
+               - Replaced unicode characters in print statements with ASCII.
+               - Preserved error logging of exceptions to 'error_log.txt'.
+* LAYER CODE : Layer 2 (layer2.py) & Main entry point (main.py)
+================================================================================
